@@ -8,6 +8,7 @@ PID control loops and thruster allocation — takes the vehicle's current state 
 |---|---|
 | `auv_control/pid.py` | Generic, reusable PID controller class. See `docs/concepts/pid-control.md` for what each term does. |
 | `auv_control/pid_control_node.py` | Runs all 6 PID loops (roll, pitch, yaw, depth, altitude, surge). Reads `/odometry/filtered` + `/ping1d/range` + `/auv/setpoint`, publishes `/auv/wrench`. |
+| `auv_control/rates.py` | Works out how fast each measurement is changing, per incoming sample, for the PID derivative terms. No ROS. |
 | `auv_control/thruster_allocator_node.py` | Converts a `Wrench` into 8 individual thruster angle commands, based on confirmed thruster positions. Reads `/auv/wrench`, publishes `/auv/thruster_commands`. |
 | `auv_control/thruster_interface_node.py` | The only node that actually talks to hardware — drives the PCA9685 servo/ESC board. Reads `/auv/thruster_commands`. |
 | `config/pid_gains.yaml` | All tunable PID gains. Edit this to tune, not the Python code. |
@@ -146,6 +147,24 @@ the ESCs disconnected. Run a single interface instance.
 ## Tuning
 
 Edit `config/pid_gains.yaml`, then restart `pid_control_node` — no rebuild needed for a YAML-only change. Full step-by-step tuning procedure, safety checklist, and unit gotchas (radians for angles, meters for altitude) are written up separately — ask whoever ran the last tuning session, or check the relevant sensor doc's tuning log (`docs/sensors/vn100.md`, `docs/sensors/ping-sonar.md`) for prior results before starting from scratch.
+
+### Derivative (D) term
+
+Every loop's D term reacts to how fast the vehicle is moving, not how fast the
+error changes, so a setpoint jump (a dive step, or a mission turn that arrives in
+3° steps) can't spike it. It is also low-pass filtered, because differencing noisy
+samples amplifies the noise. Three settings in `pid_gains.yaml` control it:
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `<axis>_d_tau` | 0.1 s | Filter time constant per axis. 0 = no filtering. Larger cuts more noise but reacts later. |
+| `use_gyro_for_derivative` | false | Roll/pitch/yaw D from the gyro (EKF angular velocity) instead of differencing the orientation. Bench-check the gyro sign first. |
+| `derivative_max_gap_s` | 0.2 s | No new sample for this long and the rate counts as zero, so D fades out. |
+
+Why, the numbers behind the defaults and how they were tested:
+[`docs/references/derivative-filtering.md`](../docs/references/derivative-filtering.md).
+Unit tests: `python3 -m unittest discover -s auv_control/test -v` from the
+repository root (`test_pid.py`, `test_rates.py`, no ROS needed).
 
 ## Manual testing without a mission running
 
