@@ -10,11 +10,16 @@ in this node (not its own node) because creating a second ServoKit resets
 the PCA9685 and would briefly cut the signal to every thruster.
 """
 
+import math
+
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 
 from auv_msgs.msg import ThrusterCommands
 from std_msgs.msg import Float32
+from std_srvs.srv import Trigger
 
 try:
     from adafruit_servokit import ServoKit
@@ -46,6 +51,17 @@ class ThrusterInterfaceNode(Node):
     def __init__(self):
         super().__init__('thruster_interface_node')
 
+        self._timeout_s = self.declare_parameter(
+            'command_timeout_s', 0.5, ParameterDescriptor(read_only=True)).value
+        if not math.isfinite(self._timeout_s) or self._timeout_s <= 0:
+            raise ValueError('command_timeout_s must be finite and positive')
+
+        # Timer, service and subscriptions share the mutually exclusive default group.
+        self._steady = Clock(clock_type=ClockType.STEADY_TIME)
+        self._last_command_ns = None
+        self._latched = False
+        self._neutral_received_ns = None
+
         # check that servo kit is installed, otherwise PCA9685 can't communicate with thrusters
         if HARDWARE_AVAILABLE:
             self.kit = ServoKit(channels=16)  # default 50 Hz, fine for ESCs and the servo
@@ -53,21 +69,29 @@ class ThrusterInterfaceNode(Node):
         else:
             self.kit = None
             self.get_logger().warn(
-                'adafruit_servokit not available -- commands will be logged, not sent.')
+                'adafruit_servokit not available -- thruster output disabled.')
 
         self._last_sent = {name: None for name in CHANNELS}
+        self._failed_channels = set()
         self.initialize_escs()
 
+        self._gripper_available = True
         # gripper setup: match the servo's pulse range, then start open
         if self.kit is not None:
-            self.kit.servo[GRIPPER_CH].set_pulse_width_range(
-                GRIPPER_MIN_US, GRIPPER_MAX_US)
+            try:
+                self.kit.servo[GRIPPER_CH].set_pulse_width_range(
+                    GRIPPER_MIN_US, GRIPPER_MAX_US)
+            except Exception as exc:
+                self._trip(f'gripper setup failed: {exc}')
+                self._gripper_available = False
         self._gripper_last = None
         self.set_gripper(GRIPPER_OPEN)
 
-        # subscribes to thruster commands
+        # Keep only the newest pending command to limit stale input after a stall.
         self.create_subscription(
-            ThrusterCommands, '/auv/thruster_commands', self.command_callback, 10)
+            ThrusterCommands, '/auv/thruster_commands', self.command_callback, 1)
+        self.create_timer(0.02, self._watchdog, clock=self._steady)
+        self.create_service(Trigger, '/auv/rearm_thrusters', self._rearm)
 
         # subscribes to gripper commands (fraction 0.0-1.0, clamped to calibrated limits)
         self.create_subscription(
@@ -76,27 +100,99 @@ class ThrusterInterfaceNode(Node):
     def initialize_escs(self):
         self.get_logger().info(
             'Initializing thrusters -- should hear two beeps after power cycle')
-        for name in CHANNELS:
-            self._send(name, NEUTRAL)
+        if not self._neutralize():
+            self._trip('startup neutral write failed')
 
-    def _send(self, name, angle):
-        # if no change in commmand, don't send to thrusters
-        if self._last_sent[name] == angle:
-            return
+    def _send(self, name, angle, *, force=False):
+        if not force and self._last_sent[name] == angle:
+            return True
+        if self.kit is None:
+            return False
+        try:
+            self.kit.servo[CHANNELS[name]].angle = angle
+        except Exception as exc:
+            # A bus error can occur after the device accepted the write.
+            # Treat the output as unknown, even if it was previously neutral.
+            self._last_sent[name] = None
+            if name not in self._failed_channels:
+                self.get_logger().error(f'PWM write failed on {name}: {exc}')
+                self._failed_channels.add(name)
+            return False
         self._last_sent[name] = angle
-        if self.kit is not None:
-            self.kit.servo[CHANNELS[name]].angle = angle # send new command to thrusters
+        self._failed_channels.discard(name)
+        return True
 
-    # send command on auv/thruster_commands to thrusters
+    def _neutralize(self, *, force=False):
+        # Always attempt all eight channels, even if one write fails.
+        success = True
+        for name in CHANNELS:
+            if not self._send(name, NEUTRAL, force=force):
+                success = False
+        return success
+
+    def _trip(self, reason):
+        self._neutral_received_ns = None
+        if not self._latched:
+            self._latched = True
+            self.get_logger().error(f'Thruster watchdog latched: {reason}. Requesting neutral.')
+            self._neutralize(force=True)
+
+    def _expired(self, now, received):
+        return received is not None and (now - received) / 1e9 >= self._timeout_s
+
+    def _check_timeout(self, now):
+        if not self._latched and self._expired(now, self._last_command_ns):
+            self._trip('command timeout')
+
+    def _watchdog(self):
+        if self._latched:
+            self._neutralize()  # retry only failed writes
+        else:
+            self._check_timeout(self._steady.now().nanoseconds)
+
     def command_callback(self, msg: ThrusterCommands):
-        self._send('a1', msg.a1)
-        self._send('a2', msg.a2)
-        self._send('a3', msg.a3)
-        self._send('a4', msg.a4)
-        self._send('m1', msg.m1)
-        self._send('m2', msg.m2)
-        self._send('m3', msg.m3)
-        self._send('m4', msg.m4)
+        now = self._steady.now().nanoseconds
+        # A late command may be dispatched before the next timer callback.
+        self._check_timeout(now)
+        angles = {name: getattr(msg, name, None) for name in CHANNELS}
+        if not all(isinstance(a, (float, int)) and 60.0 <= a <= 120.0
+                   and math.isfinite(a) for a in angles.values()):
+            self._trip('invalid thruster command')
+            return
+
+        if self._latched:
+            neutral = all(a == NEUTRAL for a in angles.values())
+            self._neutral_received_ns = now if neutral and self._neutralize() else None
+            return
+
+        for name, angle in angles.items():
+            if not self._send(name, angle):
+                self._trip(f'PWM write failed on {name}')
+                return
+        self._last_command_ns = now
+
+    def _rearm(self, request, response):
+        now = self._steady.now().nanoseconds
+        self._check_timeout(now)
+        received = self._neutral_received_ns
+        response.success = False
+        if not self._latched:
+            response.message = 'Watchdog is not latched.'
+        elif received is None or self._expired(now, received):
+            response.message = 'Send a fresh all-neutral command before rearming.'
+        elif not self._neutralize(force=True):
+            self._neutral_received_ns = None
+            response.message = 'Neutral PWM write failed. Watchdog remains latched.'
+        elif self._expired(self._steady.now().nanoseconds, received):
+            response.message = 'Neutral command expired during PWM writes. Still latched.'
+        else:
+            self._last_command_ns = received
+            self._neutral_received_ns = None
+            self._latched = False
+            response.success = True
+            response.message = 'Thruster watchdog rearmed at neutral.'
+            self.get_logger().info(response.message)
+        return response
 
     def set_gripper(self, fraction):
         # clamp to the calibrated limits so a bad command can't stall the servo
@@ -107,24 +203,26 @@ class ThrusterInterfaceNode(Node):
                 f'Gripper command {fraction:.3f} clamped to {clamped:.3f}')
         if clamped == self._gripper_last:
             return
-        self._gripper_last = clamped
+        if not self._gripper_available:
+            return
         if self.kit is not None:
-            self.kit.servo[GRIPPER_CH].fraction = clamped
+            try:
+                self.kit.servo[GRIPPER_CH].fraction = clamped
+            except Exception as exc:
+                self._gripper_last = None
+                self._trip(f'gripper PWM write failed: {exc}')
+                return
+            self._gripper_last = clamped
         else:
             self.get_logger().info(f'[no hardware] gripper -> {clamped:.3f}')
 
     def gripper_callback(self, msg: Float32):
         self.set_gripper(msg.data)
 
-    # STOPS ALL THRUSTERS when this node quits (thrusters should never be left running
     def destroy_node(self):
-        # Safety: return every thruster to neutral on shutdown, unlike the
-        # original script, which only stopped motors on a normal mission
-        # finish -- not on Ctrl+C or a crash.
+        # Best effort on orderly shutdown. A hard crash can bypass this method.
         self.get_logger().info('Shutting down -- returning all thrusters to neutral')
-        for name in CHANNELS:
-            self._last_sent[name] = None
-            self._send(name, NEUTRAL)
+        self._neutralize(force=True)
 
         # Open the gripper so the servo isn't left squeezing at stall.
         self.get_logger().info('Shutting down -- opening gripper')
