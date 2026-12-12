@@ -65,6 +65,54 @@ isolated setup below instead.
 
 `thruster_interface_node` will attempt to arm the ESCs on startup — listen for two beeps, same as the original hardcoded script.
 
+## Setpoint watchdog
+
+The PID node waits for a valid `/auv/setpoint` and publishes **zero force and
+torque on all axes at 20 Hz** while waiting. Only a valid setpoint refreshes
+the deadline. Repeating an identical target is expected. Odometry and sonar
+traffic have no effect on freshness.
+
+- `setpoint_timeout_s` defaults to **1.0 second**. Set a finite positive double
+  at startup, for example `--ros-args -p setpoint_timeout_s:=1.5` on the PID
+  executable. The parameter is read-only while running. Keep the publication
+  interval well below the timeout.
+- The subscriber keeps one pending message. The controller checks finite
+  position Z and linear velocity X, the altitude selection flag and a unit
+  orientation quaternion. It normalizes rounding errors within 0.001 of unit
+  length. A zero quaternion is invalid. Use (0, 0, 0, 1) for identity.
+- Invalid input immediately disables the target. The loop checks elapsed
+  steady time before every PID calculation and expires the target at or
+  beyond the deadline. A late callback cannot reuse expired PID history.
+  Both faults reset all six PIDs. While inactive the loop skips PID updates
+  and keeps publishing zero wrench. No automatic surfacing is commanded.
+- **Recovery is automatic.** A fresh valid setpoint resets PID history and
+  restarts the ROS timestep from receipt. Fault and recovery logs appear
+  once per transition. A steady timer keeps running if simulated time pauses.
+  PID calculations use ROS elapsed time. A stationary or backward ROS clock
+  produces zero wrench for that tick without advancing the integrators.
+
+With a healthy control chain, the allocator converts each zero wrench to
+eight 90° commands. This keeps the separate thruster watchdog supplied with
+neutral traffic. A PID or allocator outage can still latch that watchdog.
+A new setpoint cannot clear a downstream latch. Follow the [thruster recovery
+procedure](#recovery) with neutral commands before requesting motion.
+
+### Publisher compatibility and limits
+
+The [manual publisher](#manual-pid-test) is the only setpoint publisher on
+`main`. One-shot and short-burst publishers lose control after the timeout.
+The separate `mission-december-try` branch publishes at 10 Hz by default and
+sets a yaw quaternion. Its ROS-time timer can pause in simulation, causing
+the steady watchdog to expire. Its repeated targets, including those in
+waiting or terminal states, continue to count as fresh while published.
+
+Receipt time measures traffic. **A publisher repeatedly sending an outdated
+target can keep it active indefinitely.** The message has no source timestamp.
+Queue depth one reduces backlog but cannot identify a delayed message or
+verify sensor health. Scheduling and transport delays can postpone the stop
+beyond the nominal 50 ms control tick. Zero wrench does not guarantee that
+the vehicle holds position or depth.
+
 ## Thruster command watchdog
 
 The interface starts at 90° on all eight channels and waits for its first valid
@@ -106,7 +154,14 @@ remains independent.
 From the repository root, run
 `python3 -m unittest discover -s auv_control/test -v`. The suite replaces ROS,
 ServoKit and the clock before loading the interface. No board is opened.
-All 13 tests passed locally, covering startup and channel mapping, 20 Hz traffic,
+All 27 tests passed locally. The 14 setpoint tests use nonzero gains in memory,
+independent clocks and a mocked board. They cover a five-second stream, invalid
+targets, timeout boundaries, PID resets and recovery, sensor isolation, paused
+time, late callbacks, and the manual publisher. The integration test connects
+the PID, allocator and interface callbacks and checks that neutral traffic
+continues after expiry without latching the thruster watchdog.
+
+The 13 thruster tests cover startup and channel mapping, 20 Hz traffic,
 timeout boundaries and delayed callbacks, invalid frames, repeated ticks,
 recovery and stale rearm requests, timeout overrides, PWM faults and retries,
 gripper isolation and shutdown. Real ROS scheduling and board behavior remain
@@ -121,7 +176,7 @@ unverified.
   cutoff. The latch is in memory and resets on process restart.
 - The subscription keeps the newest pending frame. Messages have no source
   timestamp. Delayed frames and a controller continuously republishing stale
-  intent can still appear valid. A separate setpoint watchdog remains future work.
+  intent can still appear valid. See the [setpoint watchdog](#setpoint-watchdog) for upstream coverage.
 
 Before powered testing, isolate propulsion power, secure the vehicle and verify
 the independent cutoff. Use a logic analyzer on the controller outputs with
@@ -190,10 +245,27 @@ Stop the manual publisher and both standalone nodes before starting bringup
 once. Leave the PID controller as the only wrench publisher and disable any
 other setpoint publishers.
 
-Publish a Setpoint offset from the current orientation for manual PID testing:
+With propulsion isolated, choose `roll`, `pitch` or `yaw`, an offset in degrees
+and a required finite positive duration in seconds. For example, request a
+10-degree yaw offset for five seconds.
+
 ```bash
-ros2 run auv_control publish_setpoint <roll|pitch|yaw> <degrees offset>
+ros2 run auv_control publish_setpoint yaw 10 5
 ```
+
+The tool waits for filtered odometry, calculates the target orientation once
+and publishes it at 10 Hz for the specified wall-clock duration. It requests
+zero surge velocity and Z = 0 in depth mode. Stopping the publisher, including
+with Ctrl+C, lets the last setpoint expire. **Output can continue until the
+timeout** measured from the last receipt.
+
+For ROS verification, observe `/auv/setpoint`, `/auv/wrench` and
+`/auv/thruster_commands` with `ros2 topic echo`. Check the fixed orientation,
+then all-zero wrench and eight neutral angles after expiry. Use `ros2 topic hz`
+to check the 10 Hz input and continued 20 Hz output. Repeat with simulated
+time paused and confirm fresh traffic restores control after time resumes.
+The checked-in gains are zero, so use isolated simulation with temporary
+nonzero test gains to distinguish active PID output from the failsafe.
 
 ## Safety notes
 
