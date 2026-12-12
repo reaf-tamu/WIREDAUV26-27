@@ -44,6 +44,8 @@ This is D's whole purpose: **it's damping, fighting the overshoot/oscillation th
 
 **The catch — noise sensitivity:** derivative is a rate of change, and rates of change amplify noise badly. If your sensor reading jitters even slightly from sample to sample, the derivative term can spike wildly, injecting jittery, aggressive corrections into an otherwise smooth control loop. This is why D is the term most often left out entirely, or run through a low-pass filter before use.
 
+**What our controller does about it:** `auv_control/pid.py` low-pass filters the D term, and takes it from how fast the *measurement* changes rather than the error. With a still setpoint those are the same thing; the difference is that a sudden setpoint change (like starting a dive) no longer makes D spike for one tick, which is called *derivative kick*. See [`docs/references/derivative-filtering.md`](../references/derivative-filtering.md) for the settings and the simulation results.
+
 ## Putting it together
 
 ```

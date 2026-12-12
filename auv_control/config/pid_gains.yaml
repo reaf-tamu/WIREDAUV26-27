@@ -18,3 +18,28 @@ pid_control_node:
     surge_kp: 0.0
     surge_ki: 0.0
     surge_kd: 0.0
+
+    # Derivative filter time constants, seconds (0.0 = no filtering; write 0.0, not 0,
+    # or ROS 2 refuses the integer for a float parameter). Differencing noisy
+    # samples amplifies the noise: 1 cm of depth noise alone makes a D term of ~0.28
+    # (on the -1..1 output) at kd = 1. 0.1 s (1.6 Hz cutoff) cut that to 0.075 in the
+    # pre-qual simulation without slowing the dive or turns; 0.2 s was also fine there.
+    # Starting values only: set them from the sensor noise measured on the bench.
+    # See docs/references/derivative-filtering.md.
+    roll_d_tau: 0.1
+    pitch_d_tau: 0.1
+    yaw_d_tau: 0.1
+    depth_d_tau: 0.1
+    altitude_d_tau: 0.1
+    surge_d_tau: 0.1
+
+    # true = roll/pitch/yaw D terms use the EKF's angular velocity (VN-100 gyro) instead
+    # of differencing the orientation. Less noisy, but leave false until a bench test
+    # shows the gyro's sign matches the direction the heading changes. A flipped sign
+    # makes D push the wrong way and the vehicle oscillates.
+    use_gyro_for_derivative: false
+
+    # Seconds without a new sample before a D-term rate counts as zero, so D fades out
+    # instead of acting on an old rate. The EKF publishes at 30 Hz and the sonar at
+    # 10 Hz, so 0.2 s is several missed messages.
+    derivative_max_gap_s: 0.2
