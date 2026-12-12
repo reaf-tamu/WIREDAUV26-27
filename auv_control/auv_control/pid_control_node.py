@@ -48,9 +48,11 @@ Publishes:
 import math
 
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from geometry_msgs.msg import Wrench
+from geometry_msgs.msg import Quaternion, Wrench
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Range
 from auv_msgs.msg import Setpoint
@@ -92,6 +94,14 @@ def shortest_angle_diff(target, current):
 class PIDControlNode(Node):
     def __init__(self):
         super().__init__('pid_control_node')
+
+        self._timeout_s = self.declare_parameter(
+            'setpoint_timeout_s', 1.0, ParameterDescriptor(read_only=True)).value
+        if not math.isfinite(self._timeout_s) or self._timeout_s <= 0:
+            raise ValueError('setpoint_timeout_s must be finite and positive')
+        self._steady = Clock(clock_type=ClockType.STEADY_TIME)
+        self._last_setpoint_ns = None
+        self._faulted = False
 
         # default parameter values (set to 0)
         self.declare_parameter('roll_kp', 0.0)
@@ -173,12 +183,12 @@ class PIDControlNode(Node):
         # subscribe to odometry, where current positions are published
         self.create_subscription(Odometry, '/odometry/filtered', self.odom_callback, 10)
         # subscribe to setpoint, where target positions are published
-        self.create_subscription(Setpoint, '/auv/setpoint', self.setpoint_callback, 10)
+        self.create_subscription(Setpoint, '/auv/setpoint', self.setpoint_callback, 1)
         # subscribe to pinger data, since odometry only in
         self.create_subscription(Range, '/ping1d/range', self.range_callback, qos_profile_sensor_data)
         self.wrench_pub = self.create_publisher(Wrench, '/auv/wrench', 10)
 
-        self.timer = self.create_timer(0.05, self.control_loop)  # 20 Hz
+        self.timer = self.create_timer(0.05, self.control_loop, clock=self._steady)  # 20 Hz
       
     # callback functions called when data arrives on the topic
     # stores all important fields in msg for program to use
@@ -194,24 +204,75 @@ class PIDControlNode(Node):
         # touches the EKF. See module docstring for why.
         self.current_altitude = msg.range
 
+    def _reset_pids(self):
+        for pid in (self.roll_pid, self.pitch_pid, self.yaw_pid,
+                    self.depth_pid, self.altitude_pid, self.surge_pid):
+            pid.reset()
+
+    def _deactivate(self, reason):
+        if not self._faulted:
+            self._last_setpoint_ns = None
+            self._faulted = True
+            self._reset_pids()
+            self.wrench_pub.publish(Wrench())
+            self.get_logger().warn(f'Setpoint watchdog: {reason}. Publishing zero wrench.')
+
+    def _expired(self, now_ns):
+        return (self._last_setpoint_ns is not None and
+                (now_ns - self._last_setpoint_ns) / 1e9 >= self._timeout_s)
+
     def setpoint_callback(self, msg: Setpoint):
-        self.setpoint_roll = quaternion_to_roll(msg.desired_pose.orientation)
-        self.setpoint_pitch = quaternion_to_pitch(msg.desired_pose.orientation)
-        self.setpoint_yaw = quaternion_to_yaw(msg.desired_pose.orientation)
-        self.setpoint_depth = msg.desired_pose.position.z
-        self.setpoint_surge_velocity = msg.desired_velocity.linear.x
+        received = self._steady.now().nanoseconds
+        q = msg.desired_pose.orientation
+        z = msg.desired_pose.position.z
+        surge = msg.desired_velocity.linear.x
+        norm = math.hypot(q.x, q.y, q.z, q.w)
+        if (not math.isfinite(z) or not math.isfinite(surge)
+                or not math.isclose(norm, 1.0, abs_tol=1e-3)
+                or not isinstance(msg.use_altitude_hold, bool)):
+            self._deactivate('invalid setpoint')
+            return
+
+        # Normalize small rounding errors before converting to Euler angles.
+        unit = Quaternion(x=q.x / norm, y=q.y / norm, z=q.z / norm, w=q.w / norm)
+        # A new message can be dispatched before an overdue timer callback.
+        if self._expired(received):
+            self._deactivate('setpoint expired')
+        if self._last_setpoint_ns is None:
+            self._reset_pids()
+            self.last_time = self.get_clock().now()
+            if self._faulted:
+                self.get_logger().info('Setpoint watchdog recovered with a fresh target.')
+                self._faulted = False
+
+        self._last_setpoint_ns = received
+        self.setpoint_roll = quaternion_to_roll(unit)
+        self.setpoint_pitch = quaternion_to_pitch(unit)
+        self.setpoint_yaw = quaternion_to_yaw(unit)
+        self.setpoint_depth = z
+        self.setpoint_surge_velocity = surge
         self.use_altitude_hold = msg.use_altitude_hold
         # When in altitude mode, the setpoint's z field is repurposed to
         # mean "desired altitude" rather than "desired depth" -- avoids
         # needing a second position field in the message.
         if self.use_altitude_hold:
-            self.setpoint_altitude = msg.desired_pose.position.z
+            self.setpoint_altitude = z
 
     def control_loop(self):
+        # Safety uses elapsed steady time even if /clock is paused. Only ROS
+        # time advances the PID integrals and derivatives during simulation.
+        if self._expired(self._steady.now().nanoseconds):
+            self._deactivate('setpoint expired')
+            return
+        if self._last_setpoint_ns is None:
+            self.wrench_pub.publish(Wrench())
+            return
+
         now = self.get_clock().now()
         dt = (now - self.last_time).nanoseconds / 1e9
         self.last_time = now
         if dt <= 0.0:
+            self.wrench_pub.publish(Wrench())
             return
 
         # PID outputs scale of -1 to 1, indicating how to push value in given direction
